@@ -1,0 +1,543 @@
+import os
+import pandas as pd
+
+# Load configuration
+configfile: "config.yaml"
+
+# Create output directories
+os.makedirs(config["output_dir"], exist_ok=True)
+os.makedirs(config["logs_dir"], exist_ok=True)
+os.makedirs(config["flags_dir"], exist_ok=True)
+
+# Load sample information
+samples_df = pd.read_csv(config["samples_config"], sep='\t').set_index("sample", drop=False)
+
+# Define the sample list
+SAMPLES = list(samples_df.index)
+
+# Tool paths
+HISAT2 = "/home/data/shawn/miniconda3/envs/RNAseq/bin/hisat2"
+SAMTOOLS = "/home/data/shawn/miniconda3/envs/RNAseq/bin/samtools"
+STRINGTIE = "/home/data/shawn/miniconda3/envs/RNAseq/bin/stringtie"
+EXTRACT_SPLICE_SITES = "/home/data/shawn/miniconda3/envs/RNAseq/bin/extract_splice_sites.py"
+GFFREAD = "/home/data/shawn/miniconda3/envs/py2/bin/gffread"
+PREPDE = "/home/data/shawn/miniconda3/envs/RNAseq/bin/prepDE.py"
+RSCRIPT = "/usr/local/bin/Rscript"  
+R = "/usr/local/bin/R"              
+# Path to the TPM extraction script (fixed in the template directory)
+TPM_SCRIPT = os.path.expanduser("~/.hisat_stringtie_snakemake/extract_tpm_ballgown.R")
+# Check whether the script exists
+if not os.path.exists(TPM_SCRIPT):
+    print(f"Warning: TPM extraction script not found at: {TPM_SCRIPT}")
+    print("TPM extraction rules may fail.")
+
+# Function to check whether the HISAT2 index exists
+def check_hisat2_index():
+    index_files = [
+        f"{config['hisat2_index']}.1.ht2",
+        f"{config['hisat2_index']}.2.ht2", 
+        f"{config['hisat2_index']}.3.ht2",
+        f"{config['hisat2_index']}.4.ht2",
+        f"{config['hisat2_index']}.5.ht2",
+        f"{config['hisat2_index']}.6.ht2",
+        f"{config['hisat2_index']}.7.ht2",
+        f"{config['hisat2_index']}.8.ht2"
+    ]
+    
+    missing_files = [f for f in index_files if not os.path.exists(f)]
+    if missing_files:
+        print(f"错误: HISAT2索引文件不存在: {missing_files}")
+        print("请先构建索引或检查配置中的 hisat2_index 路径")
+        return False
+    return True
+
+# Check the index before starting the workflow
+if not check_hisat2_index():
+    exit(1)
+
+# Output file path functions
+def get_bam(wildcards):
+    return f"{config['output_dir']}/bams/{wildcards.sample}.sorted.bam"
+
+def get_gtf(wildcards, assembly_type):
+    return f"{config['output_dir']}/assemblies/{assembly_type}/{wildcards.sample}.gtf"
+
+def get_flag(step, wildcards=None, extra=""):
+    """Generate the flag file path."""
+    if wildcards and hasattr(wildcards, 'sample'):
+        return f"{config['flags_dir']}/{step}_{wildcards.sample}{extra}.flag"
+    elif wildcards and isinstance(wildcards, str):
+        return f"{config['flags_dir']}/{step}_{wildcards}{extra}.flag"
+    else:
+        return f"{config['flags_dir']}/{step}{extra}.flag"
+
+# Define all targets
+rule all:
+    input:
+        # Select final outputs based on the analysis mode
+        de_novo_final = expand(f"{config['output_dir']}/assemblies/de_novo/{{sample}}.gtf", sample=SAMPLES) if config["assembly_mode"] in ["de_novo", "both"] else [],
+        guided_final = expand(f"{config['output_dir']}/assemblies/guided/{{sample}}.gtf", sample=SAMPLES) if config["assembly_mode"] in ["guided", "both"] else [],
+        # De novo assemblies need to be merged
+        merged_de_novo = f"{config['output_dir']}/assemblies/merged_de_novo.gtf" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        de_novo_transcripts = f"{config['output_dir']}/assemblies/merged_de_novo_transcripts.fa" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        # BAM files
+        bams = expand(f"{config['output_dir']}/bams/{{sample}}.sorted.bam", sample=SAMPLES),
+        bam_indexes = expand(f"{config['output_dir']}/bams/{{sample}}.sorted.bam.bai", sample=SAMPLES),
+        # ===== Count matrix files =====
+        de_novo_gene_counts = f"{config['output_dir']}/counts/de_novo/gene_count_matrix.csv" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        de_novo_transcript_counts = f"{config['output_dir']}/counts/de_novo/transcript_count_matrix.csv" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        guided_gene_counts = f"{config['output_dir']}/counts/guided/gene_count_matrix.csv" if config["assembly_mode"] in ["guided", "both"] else [],
+        guided_transcript_counts = f"{config['output_dir']}/counts/guided/transcript_count_matrix.csv" if config["assembly_mode"] in ["guided", "both"] else [],
+        # ===== TPM/FPKM matrix files =====
+        # De novo mode still requires extraction from Ballgown
+        de_novo_gene_tpm = f"{config['output_dir']}/counts/de_novo/gene_tpm.txt" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        de_novo_transcript_tpm = f"{config['output_dir']}/counts/de_novo/transcript_tpm.txt" if config["assembly_mode"] in ["de_novo", "both"] else [],
+        # In guided mode, merge values directly from gene_abundance.tab files
+        guided_gene_tpm = f"{config['output_dir']}/counts/guided/gene_tpm_matrix.txt" if config["assembly_mode"] in ["guided", "both"] else [],
+        guided_gene_fpkm = f"{config['output_dir']}/counts/guided/gene_fpkm_matrix.txt" if config["assembly_mode"] in ["guided", "both"] else []
+
+
+# Extract splice sites (required only in guided mode)
+rule extract_splice_sites:
+    input:
+        gff = config["gff"]
+    output:
+        splice_sites = f"{config['output_dir']}/splice_sites.ss",
+        flag = get_flag("extract_splice_sites")
+    log:
+        f"{config['logs_dir']}/extract_splice_sites.log"
+    resources:
+        mem_mb = 1000,
+        time_min = 10
+    shell:
+        """
+        {EXTRACT_SPLICE_SITES} {input.gff} > {output.splice_sites} 2> {log}
+        touch {output.flag}
+        """
+
+# HISAT2 alignment
+rule hisat2_align:
+    input:
+        r1 = lambda wildcards: samples_df.loc[wildcards.sample, "r1"],
+        r2 = lambda wildcards: samples_df.loc[wildcards.sample, "r2"],
+        splice_sites = f"{config['output_dir']}/splice_sites.ss" if config["assembly_mode"] in ["guided", "both"] else []
+    output:
+        sam = temp(f"{config['output_dir']}/sam/{{sample}}.sam"),
+        summary = f"{config['output_dir']}/hisat2_summary/{{sample}}_summary.txt",
+        flag = f"{config['flags_dir']}/hisat2_align_{{sample}}.flag"
+    log:
+        f"{config['logs_dir']}/hisat2_align_{{sample}}.log"
+    params:
+        index_base = config["hisat2_index"],
+        strandness = "" if config["hisat2"]["strandness"] == "unstranded" else f"--rna-strandness {config['hisat2']['strandness']}",
+        extra = config["hisat2"]["extra_params"],
+        use_splice = "true" if config["assembly_mode"] in ["guided", "both"] else "false"
+    threads: config["hisat2"]["threads"]
+    resources:
+        mem_mb = 8000,
+        time_min = 60
+    shell:
+        """
+        if [ "{params.use_splice}" = "true" ] && [ -s "{input.splice_sites}" ]; then
+            SPLICE_PARAM="--known-splicesite-infile {input.splice_sites}"
+        else
+            SPLICE_PARAM=""
+        fi
+        
+        {HISAT2} -x {params.index_base} \
+            -1 {input.r1} -2 {input.r2} \
+            {params.strandness} \
+            $SPLICE_PARAM \
+            {params.extra} \
+            -p {threads} \
+            --summary-file {output.summary} \
+            -S {output.sam} 2> {log}
+        touch {output.flag}
+        """
+
+# Convert SAM to BAM and sort
+rule sam_to_bam:
+    input:
+        sam = rules.hisat2_align.output.sam
+    output:
+        bam = f"{config['output_dir']}/bams/{{sample}}.sorted.bam",
+        flag = get_flag("sam_to_bam", "{sample}")
+    log:
+        f"{config['logs_dir']}/sam_to_bam_{{sample}}.log"
+    params:
+        threads = config["samtools"]["threads"]
+    resources:
+        mem_mb = 4000,
+        time_min = 30
+    shell:
+        """
+        {SAMTOOLS} view -@ {params.threads} -bS {input.sam} | \
+        {SAMTOOLS} sort -@ {params.threads} -o {output.bam} - 2> {log}
+        touch {output.flag}
+        """
+
+# Create BAM indexes
+rule index_bam:
+    input:
+        bam = rules.sam_to_bam.output.bam
+    output:
+        bai = f"{config['output_dir']}/bams/{{sample}}.sorted.bam.bai",
+        flag = get_flag("index_bam", "{sample}")
+    log:
+        f"{config['logs_dir']}/index_bam_{{sample}}.log"
+    params:
+        threads = config["samtools"]["threads"]
+    resources:
+        mem_mb = 1000,
+        time_min = 5
+    shell:
+        """
+        {SAMTOOLS} index -@ {params.threads} {input.bam} 2> {log}
+        touch {output.flag}
+        """
+
+# De novo assembly - predict novel transcripts
+rule stringtie_de_novo:
+    input:
+        bam = rules.sam_to_bam.output.bam
+    output:
+        gtf = f"{config['output_dir']}/assemblies/de_novo/{{sample}}.gtf",
+        flag = get_flag("stringtie_de_novo", "{sample}")
+    log:
+        f"{config['logs_dir']}/stringtie_de_novo_{{sample}}.log"
+    params:
+        threads = config["stringtie"]["threads"],
+        extra = config["stringtie"]["de_novo_extra"]
+    threads: config["stringtie"]["threads"]
+    resources:
+        mem_mb = 4000,
+        time_min = 30
+    shell:
+        """
+        {STRINGTIE} {input.bam} \
+            -o {output.gtf} \
+            -p {threads} \
+            -l {wildcards.sample} \
+            {params.extra} 2> {log}
+        touch {output.flag}
+        """
+
+# Run guided StringTie assembly
+rule stringtie_guided:
+    input:
+        bam = rules.sam_to_bam.output.bam,
+        gff = config["gff"]
+    output:
+        gtf = f"{config['output_dir']}/assemblies/guided/{{sample}}.gtf",
+        abundance = f"{config['output_dir']}/assemblies/guided/{{sample}}/t_data.ctab",
+        gene_abundance = f"{config['output_dir']}/assemblies/guided/{{sample}}/gene_abundance.tab",
+        flag = get_flag("stringtie_guided", "{sample}")
+    log:
+        f"{config['logs_dir']}/stringtie_guided_{{sample}}.log"
+    params:
+        threads = config["stringtie"]["threads"],
+        extra = config["stringtie"]["guided_extra"],
+        work_dir = f"{config['output_dir']}/assemblies/guided/{{sample}}"
+    threads: config["stringtie"]["threads"]
+    resources:
+        mem_mb = 4000,
+        time_min = 30
+    shell:
+        """
+        # Create the sample working directory
+        mkdir -p {params.work_dir}
+        
+        # Save the current directory
+        ORIGINAL_DIR=$(pwd)
+        
+        # Switch to the sample working directory and run StringTie
+        cd {params.work_dir}
+        
+        {STRINGTIE} "$ORIGINAL_DIR/{input.bam}" \
+            -o temp.gtf \
+            -p {threads} \
+            -G {input.gff} \
+            -e -B \
+            -A gene_abundance.tab \
+            -l {wildcards.sample} \
+            {params.extra} 2> "$ORIGINAL_DIR/{log}"
+        
+        # Move the GTF file to its final location
+        mv temp.gtf "$ORIGINAL_DIR/{output.gtf}"
+        
+        # Verify the files
+        if [ -f "t_data.ctab" ] && [ -f "gene_abundance.tab" ]; then
+            echo "Success: All files generated" >> "$ORIGINAL_DIR/{log}"
+            touch "$ORIGINAL_DIR/{output.flag}"
+        else
+            echo "ERROR: Missing files" >> "$ORIGINAL_DIR/{log}"
+            ls -la . >> "$ORIGINAL_DIR/{log}" 2>&1
+            exit 1
+        fi
+        """
+
+# Merge de novo assembled transcripts (required in de novo mode)
+rule merge_de_novo:
+    input:
+        gtf_list = expand(f"{config['output_dir']}/assemblies/de_novo/{{sample}}.gtf", sample=SAMPLES)
+    output:
+        merged_gtf = f"{config['output_dir']}/assemblies/merged_de_novo.gtf",
+        flag = get_flag("merge_de_novo")
+    log:
+        f"{config['logs_dir']}/merge_de_novo.log"
+    params:
+        threads = config["stringtie"]["threads"],
+        extra = config["stringtie"]["merge_extra"],
+        output_dir = config["output_dir"]
+    threads: config["stringtie"]["threads"]
+    resources:
+        mem_mb = 8000,
+        time_min = 60
+    shell:
+        """
+        find {params.output_dir}/assemblies/de_novo -name "*.gtf" > {params.output_dir}/de_novo_gtf_list.txt
+        {STRINGTIE} --merge \
+            -p {threads} \
+            -o {output.merged_gtf} \
+            {params.extra} \
+            {params.output_dir}/de_novo_gtf_list.txt 2> {log}
+        touch {output.flag}
+        """
+
+# Extract transcript sequences from the merged de novo assembly
+rule extract_de_novo_transcripts:
+    input:
+        merged_gtf = rules.merge_de_novo.output.merged_gtf,
+        genome_fasta = config["genome"]
+    output:
+        transcripts_fa = f"{config['output_dir']}/assemblies/merged_de_novo_transcripts.fa"
+    log:
+        f"{config['logs_dir']}/extract_de_novo_transcripts.log"
+    resources:
+        mem_mb = 4000,
+        time_min = 30
+    shell:
+        """
+        {GFFREAD} -g {input.genome_fasta} -w {output.transcripts_fa} {input.merged_gtf} 2> {log}
+        """
+
+# ===== De novo mode: requantify using the merged GTF =====
+rule stringtie_requantify_de_novo:
+    input:
+        bam = f"{config['output_dir']}/bams/{{sample}}.sorted.bam",
+        merged_gtf = rules.merge_de_novo.output.merged_gtf
+    output:
+        gtf = f"{config['output_dir']}/counts/de_novo/{{sample}}/{{sample}}.gtf",
+        abundance = f"{config['output_dir']}/counts/de_novo/{{sample}}/t_data.ctab",
+        gene_abundance = f"{config['output_dir']}/counts/de_novo/{{sample}}/gene_abundance.tab",
+        flag = get_flag("stringtie_requantify_de_novo", "{sample}")
+    log:
+        f"{config['logs_dir']}/stringtie_requantify_de_novo_{{sample}}.log"
+    params:
+        threads = config["stringtie"]["threads"],
+        output_dir = f"{config['output_dir']}/counts/de_novo/{{sample}}"
+    threads: config["stringtie"]["threads"]
+    resources:
+        mem_mb = 4000,
+        time_min = 30
+    shell:
+        """
+        mkdir -p {params.output_dir}
+        {STRINGTIE} -e -B \
+            -A {output.gene_abundance} \
+            -p {threads} \
+            -G {input.merged_gtf} \
+            -o {output.gtf} \
+            {input.bam} 2> {log}
+        
+        # Verify that the output file exists
+        if [ -f "{output.abundance}" ]; then
+            echo "Success: Ballgown files generated in correct location" >> {log}
+            touch {output.flag}
+        else
+            echo "ERROR: Expected file not found: {output.abundance}" >> {log}
+            echo "Files in {params.output_dir}:" >> {log}
+            ls -la {params.output_dir} >> {log} 2>&1
+            exit 1
+        fi
+        """
+
+# ===== Create the de novo sample list file =====
+rule create_sample_list_de_novo:
+    input:
+        gtf_list = expand(f"{config['output_dir']}/counts/de_novo/{{sample}}/{{sample}}.gtf", sample=SAMPLES)
+    output:
+        sample_list = f"{config['output_dir']}/counts/de_novo/sample_list.txt"
+    run:
+        with open(output.sample_list, 'w') as f:
+            for sample in SAMPLES:
+                gtf_path = f"{config['output_dir']}/counts/de_novo/{sample}/{sample}.gtf"
+                f.write(f"{sample} {gtf_path}\n")
+
+# ===== Create the guided sample list file =====
+rule create_sample_list_guided:
+    input:
+        gtf_list = expand(f"{config['output_dir']}/assemblies/guided/{{sample}}.gtf", sample=SAMPLES)
+    output:
+        sample_list = f"{config['output_dir']}/counts/guided/sample_list.txt"
+    run:
+        with open(output.sample_list, 'w') as f:
+            for sample in SAMPLES:
+                gtf_path = f"{config['output_dir']}/assemblies/guided/{sample}.gtf"
+                f.write(f"{sample} {gtf_path}\n")
+
+# ===== Generate de novo count matrices =====
+rule prepare_count_matrix_de_novo:
+    input:
+        sample_list = rules.create_sample_list_de_novo.output.sample_list,
+        gtf_list = expand(f"{config['output_dir']}/counts/de_novo/{{sample}}/{{sample}}.gtf", sample=SAMPLES)
+    output:
+        gene_count = f"{config['output_dir']}/counts/de_novo/gene_count_matrix.csv",
+        transcript_count = f"{config['output_dir']}/counts/de_novo/transcript_count_matrix.csv",
+        flag = get_flag("prepare_count_matrix_de_novo")
+    log:
+        f"{config['logs_dir']}/prepare_count_matrix_de_novo.log"
+    params:
+        output_dir = f"{config['output_dir']}/counts/de_novo"
+    resources:
+        mem_mb = 4000,
+        time_min = 20
+    shell:
+        """
+        python {PREPDE} \
+            -i {input.sample_list} \
+            -g {output.gene_count} \
+            -t {output.transcript_count} 2> {log}
+        touch {output.flag}
+        """
+
+# ===== Generate guided count matrices =====
+rule prepare_count_matrix_guided:
+    input:
+        sample_list = rules.create_sample_list_guided.output.sample_list,
+        gtf_list = expand(f"{config['output_dir']}/assemblies/guided/{{sample}}.gtf", sample=SAMPLES)
+    output:
+        gene_count = f"{config['output_dir']}/counts/guided/gene_count_matrix.csv",
+        transcript_count = f"{config['output_dir']}/counts/guided/transcript_count_matrix.csv",
+        flag = get_flag("prepare_count_matrix_guided")
+    log:
+        f"{config['logs_dir']}/prepare_count_matrix_guided.log"
+    params:
+        output_dir = f"{config['output_dir']}/counts/guided"
+    resources:
+        mem_mb = 4000,
+        time_min = 20
+    shell:
+        """
+        python {PREPDE} \
+            -i {input.sample_list} \
+            -g {output.gene_count} \
+            -t {output.transcript_count} 2> {log}
+        touch {output.flag}
+        """
+
+# ===== Generate guided-mode TPM and FPKM matrices by merging gene_abundance.tab files =====
+rule merge_gene_abundance_guided:
+    input:
+        gene_abundance_files = expand(f"{config['output_dir']}/assemblies/guided/{{sample}}/gene_abundance.tab", sample=SAMPLES)
+    output:
+        gene_tpm = f"{config['output_dir']}/counts/guided/gene_tpm_matrix.txt",
+        gene_fpkm = f"{config['output_dir']}/counts/guided/gene_fpkm_matrix.txt",
+        flag = get_flag("merge_gene_abundance_guided")
+    log:
+        f"{config['logs_dir']}/merge_gene_abundance_guided.log"
+    run:
+        import pandas as pd
+        import os
+        
+        # Initialize empty DataFrames to store TPM and FPKM values
+        tpm_df = None
+        fpkm_df = None
+        
+        for file_path in input.gene_abundance_files:
+            # Extract the sample name from the file path
+            sample_name = os.path.basename(os.path.dirname(file_path))
+            
+            try:
+                # Read the gene_abundance.tab file, skipping comment lines
+                df = pd.read_csv(file_path, sep='\t', comment='#')
+                
+                # Ensure that all required columns are present
+                if 'Gene ID' not in df.columns or 'TPM' not in df.columns or 'FPKM' not in df.columns:
+                    print(f"Warning: Missing required columns in {file_path}")
+                    continue
+                
+                # Extract the Gene ID, TPM, and FPKM columns
+                gene_tpm = df[['Gene ID', 'TPM']].copy()
+                gene_fpkm = df[['Gene ID', 'FPKM']].copy()
+                
+                # Set Gene ID as the index
+                gene_tpm.set_index('Gene ID', inplace=True)
+                gene_fpkm.set_index('Gene ID', inplace=True)
+                
+                # Rename the column using the sample name
+                gene_tpm.columns = [sample_name]
+                gene_fpkm.columns = [sample_name]
+                
+                # Merge into the combined DataFrames
+                if tpm_df is None:
+                    tpm_df = gene_tpm
+                    fpkm_df = gene_fpkm
+                else:
+                    tpm_df = tpm_df.join(gene_tpm, how='outer')
+                    fpkm_df = fpkm_df.join(gene_fpkm, how='outer')
+                    
+            except Exception as e:
+                print(f"Error processing {file_path}: {e}")
+                continue
+        
+        # Fill missing values with zero
+        tpm_df.fillna(0, inplace=True)
+        fpkm_df.fillna(0, inplace=True)
+        
+        # Save the matrices
+        tpm_df.to_csv(output.gene_tpm, sep='\t')
+        fpkm_df.to_csv(output.gene_fpkm, sep='\t')
+        
+        print(f"TPM matrix shape: {tpm_df.shape}")
+        print(f"FPKM matrix shape: {fpkm_df.shape}")
+        print(f"Generated TPM matrix: {output.gene_tpm}")
+        print(f"Generated FPKM matrix: {output.gene_fpkm}")
+        
+        # Create the flag file
+        with open(output.flag, 'w') as f:
+            f.write("completed\n")
+
+# ===== Generate de novo TPM matrices (still requires extraction from Ballgown) =====
+rule extract_tpm_ballgown_de_novo:
+    input:
+        gtf_files = expand(f"{config['output_dir']}/counts/de_novo/{{sample}}/{{sample}}.gtf",
+                          sample=SAMPLES),
+        ctab_files = expand(f"{config['output_dir']}/counts/de_novo/{{sample}}/t_data.ctab",
+                           sample=SAMPLES)
+    output:
+        gene_tpm = f"{config['output_dir']}/counts/de_novo/gene_tpm.txt",
+        transcript_tpm = f"{config['output_dir']}/counts/de_novo/transcript_tpm.txt"
+    params:
+        data_dir = f"{config['output_dir']}/counts/de_novo",
+        sample_pattern = ".",
+        output_prefix = f"{config['output_dir']}/counts/de_novo",
+        script = TPM_SCRIPT,
+        rscript = RSCRIPT
+    log:
+        f"{config['logs_dir']}/extract_tpm_ballgown_de_novo.log"
+    threads: 1
+    resources:
+        mem_mb = 16000,
+        time_min = 30
+    shell:
+        """
+        echo "========================================" > {log}
+        echo "TPM Extraction - De Novo Mode" >> {log}
+        echo "========================================" >> {log}
+        {params.rscript} {params.script} \
+            {params.data_dir} \
+            {params.sample_pattern} \
+            {params.output_prefix} \
+            >> {log} 2>&1
+        """

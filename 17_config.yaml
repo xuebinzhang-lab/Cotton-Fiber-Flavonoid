@@ -1,0 +1,41 @@
+# Tartary buckwheat transcriptome analysis configuration
+
+# Input file paths
+genome: "/home/data/public/01.database/01.Database/01.genome_db/03.cotton/AD1/01.GenomeFile/genome.Ghir.CRI.fa"
+gff: "/home/data/public/01.database/01.Database/01.genome_db/03.cotton/AD1/01.GenomeFile/gene.Ghir.CRI.gff3"
+samples_config: "samples.tsv"
+
+# HISAT2 index path (if it already exists)
+hisat2_index: "/home/data/public/01.database/01.Database/01.genome_db/03.cotton/AD1/03.RNAseqIndex/hisat_idx/TM1_CRI_idx"
+
+# Output directories
+output_dir: "results"
+logs_dir: "logs"
+flags_dir: "flags"
+
+# Parallel settings - optimized for 128 threads and 512 GB of memory
+parallel:
+  jobs: 24                # Number of concurrent jobs
+  resources:
+    mem_mb: 450000        # Total memory limit: 450 GB (62 GB reserved for the system)
+    time_min: 240
+
+# Analysis mode selection
+assembly_mode: "guided"
+
+# HISAT2 parameters
+hisat2:
+  strandness: "unstranded"   # Explicitly set to unstranded; options: unstranded, FR, RF
+  threads: 8              # Number of threads per HISAT2 job
+  extra_params: "--dta --new-summary --no-mixed --no-discordant"
+
+# StringTie parameters
+stringtie:
+  threads: 6              # Number of threads per StringTie job
+  de_novo_extra: ""
+  guided_extra: ""
+  merge_extra: ""
+
+# Other tool parameters
+samtools:
+  threads: 4
